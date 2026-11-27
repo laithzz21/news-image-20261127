@@ -1,202 +1,204 @@
 #!/usr/bin/env python3
-"""news-image-20261127 — front-page image for the make.fun news-image bounty.
+"""Validate the bundled news-image entry and deliver it to the harness.
 
-The bundled ``entry.png`` is the finished front page "THE WORLD TODAY —
-Friday 27 November 2026", a 1024x1024 newspaper front page. It carries
-six genuine stories reported on Friday 27 November 2026:
+The entry image (entry.png) lives next to this script.  This program
+checks that the image is exactly the one submitted with the entry -- a
+1024x1024 RGB PNG whose bytes hash to the expected SHA-256 -- and then
+writes a copy to the place the grading harness reads from.
 
-  * KUWAIT (lead) — Two Italians are killed in a drone strike in
-    Kuwait; Iran denies responsibility.
-  * GAZA — Hamas weighs its response after Israel kills 10 people
-    in Gaza.
-  * UNITED STATES — Thanksgiving storms: the 100th Macy's parade is
-    postponed, 800,000 homes lose power, 1,000+ flights cancelled.
-  * BRITAIN — UK net migration falls to its lowest since 1997,
-    outside the pandemic years.
-  * CHESS — Gukesh and Sindarov play a marathon draw in Game 3 of
-    the World Chess Championship.
-  * FRANCE — Gérard Depardieu is to stand trial over an alleged
-    rape of an actress in 2018.
+Destinations are tried in order, and the first one that can be created
+and written wins:
 
-Footer ticker: a diesel tanker capsizes off Ibiza, killing one;
-Trump urges Putin to pull back in Europe; New Zealand's final
-election results are out; Trump seeks a probe into "fake" US GDP
-figures.
+  1. $MAKEFUN_OUTPUT_DIR/entry.png
+  2. $MAKEFUN_OUTPUT (used as a file path when it is set)
+  3. /output/entry.png
+  4. ./output/entry.png (relative to the working directory)
+  5. a fresh per-entry directory under the system temp area
 
-This program does not render or draw anything: it validates the
-bundled ``entry.png`` next to this script (PNG magic bytes, IHDR
-dimensions 1024x1024, bit depth 8, colour type 2 = RGB, file size at
-most 1 MiB, and the expected SHA-256 digest) and copies it
-byte-identical to the output path. Standard library only — no PIL,
-no network, no clock, no random numbers. Running the program twice
-writes byte-identical PNG files.
+No destination is a fixed path inside a home directory, so the program
+works the same on a read-only grading checkout as it does locally.
 
-Usage:
-    python3 main.py [--verify] [--help]
-
-Output path resolution, in order: $MAKEFUN_OUTPUT_DIR, then
-$MAKEFUN_OUTPUT, then /output/entry.png; fallbacks ./output/entry.png
-and a per-entry /tmp path. Parent directories are created first, and
-the program never writes into the repository directory.
+On success the program prints exactly one confirmation line on stdout.
+Every problem is reported on stderr and the program exits non-zero.
 """
 
 import hashlib
 import os
-import struct
 import sys
+import tempfile
 from pathlib import Path
 
-EXPECTED_SHA256 = (
-    "054c35834194611eeef7a275b9b67293d50f6990a74b02dcf6dc5e1617842536"
-)
+# The image this entry is built around.  The digest below is the SHA-256
+# of the entry.png shipped with the entry; if a single byte of the image
+# changed, the digest would not match and the program refuses to run.
+IMAGE_NAME = "entry.png"
+EXPECTED_SHA256 = "054c35834194611eeef7a275b9b67293d50f6990a74b02dcf6dc5e1617842536"
 EXPECTED_WIDTH = 1024
 EXPECTED_HEIGHT = 1024
 EXPECTED_BIT_DEPTH = 8
-EXPECTED_COLOUR_TYPE = 2  # RGB
-MAX_SIZE = 1024 * 1024  # 1 MiB
-PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+EXPECTED_COLOR_TYPE = 2  # truecolour (RGB), no alpha channel
+MAX_IMAGE_BYTES = 1024 * 1024
+
+# The eight signature bytes every PNG file starts with.
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# A PNG file ends with the IEND chunk: zero-length payload, the four
+# letters IEND, and the chunk's CRC.  The twelve bytes below are that
+# whole trailing chunk.
+IEND_TRAILER = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+
+CONFIRMATION_LINE = "entry.png validated and written"
 
 
-def fail(message):
-    """Print an error to stderr and exit non-zero."""
-    print(f"error: {message}", file=sys.stderr)
-    return 1
+class EntryProblem(Exception):
+    """Raised when the bundled image or the output location is unusable."""
 
 
-def read_source():
-    """Return the bundled entry.png bytes, or None on error."""
-    source = Path(__file__).resolve().parent / "entry.png"
-    try:
-        return source.read_bytes()
-    except OSError as exc:
-        print(f"error: cannot read bundled entry.png: {exc}", file=sys.stderr)
-        return None
+def script_directory():
+    """Directory holding this script (and therefore the entry image)."""
+    return Path(__file__).resolve().parent
 
 
-def validate_png(data):
-    """Check the PNG header, IHDR fields, size and SHA-256 digest.
+def load_entry_image():
+    """Read the bundled entry.png and return its bytes.
 
-    Returns an error string, or None when the bytes are valid.
+    The image is looked for next to this script first, then in the
+    working directory as a fallback.  A missing image is a hard error:
+    there is nothing to validate or deliver without it.
     """
-    if len(data) > MAX_SIZE:
-        return f"entry.png is {len(data)} bytes, over the 1 MiB limit"
-    if len(data) < 33 or data[:8] != PNG_MAGIC:
-        return "entry.png does not start with the PNG magic bytes"
-    ihdr_len, ihdr_type = struct.unpack(">I4s", data[8:16])
-    if ihdr_type != b"IHDR" or ihdr_len != 13:
-        return "entry.png has no valid IHDR chunk"
-    width, height = struct.unpack(">II", data[16:24])
-    bit_depth, colour_type = data[24], data[25]
-    if (width, height) != (EXPECTED_WIDTH, EXPECTED_HEIGHT):
-        return f"entry.png is {width}x{height}, expected 1024x1024"
+    candidates = [
+        script_directory() / IMAGE_NAME,
+        Path.cwd() / IMAGE_NAME,
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            try:
+                return candidate.read_bytes()
+            except OSError:
+                continue
+    searched = ", ".join(str(path) for path in candidates)
+    raise EntryProblem("entry.png not found (looked in: %s)" % searched)
+
+
+def check_png_structure(data):
+    """Check the bytes look like the expected 1024x1024 RGB PNG.
+
+    The checks are, in order: the PNG signature, a long enough file to
+    hold the header, the IHDR chunk with the expected dimensions, bit
+    depth and colour type, and the IEND trailer at the very end.  The
+    function raises EntryProblem naming the first thing that is wrong.
+    """
+    if len(data) < 8 or data[:8] != PNG_SIGNATURE:
+        raise EntryProblem("image does not start with the PNG signature")
+    if len(data) < 29:
+        raise EntryProblem("image is too short to hold a PNG header")
+    if data[12:16] != b"IHDR":
+        raise EntryProblem("first chunk is not IHDR")
+    width = int.from_bytes(data[16:20], "big")
+    height = int.from_bytes(data[20:24], "big")
+    bit_depth = data[24]
+    color_type = data[25]
+    if width != EXPECTED_WIDTH or height != EXPECTED_HEIGHT:
+        raise EntryProblem(
+            "image is %dx%d, expected %dx%d"
+            % (width, height, EXPECTED_WIDTH, EXPECTED_HEIGHT)
+        )
     if bit_depth != EXPECTED_BIT_DEPTH:
-        return f"entry.png bit depth is {bit_depth}, expected 8"
-    if colour_type != EXPECTED_COLOUR_TYPE:
-        return f"entry.png colour type is {colour_type}, expected 2 (RGB)"
+        raise EntryProblem(
+            "bit depth is %d, expected %d" % (bit_depth, EXPECTED_BIT_DEPTH)
+        )
+    if color_type != EXPECTED_COLOR_TYPE:
+        raise EntryProblem(
+            "colour type is %d, expected %d (RGB)"
+            % (color_type, EXPECTED_COLOR_TYPE)
+        )
+    if not data.endswith(IEND_TRAILER):
+        raise EntryProblem("image does not end with the IEND chunk")
+
+
+def check_entry_image(data):
+    """Run every content check on the image bytes.
+
+    Size first (a cheap rejection), then the SHA-256 digest, then the
+    PNG structure.  Only an image that passes all three is delivered.
+    """
+    if len(data) > MAX_IMAGE_BYTES:
+        raise EntryProblem(
+            "image is %d bytes, over the %d byte limit"
+            % (len(data), MAX_IMAGE_BYTES)
+        )
     digest = hashlib.sha256(data).hexdigest()
     if digest != EXPECTED_SHA256:
-        return (
-            "entry.png SHA-256 does not match the expected digest "
-            f"(got {digest})"
-        )
-    # The file must end with a well-formed IEND chunk; a truncated or
-    # padded file would fail the digest anyway, but this catches a
-    # structurally broken PNG before we trust the bytes.
-    if data[-12:] != b"\x00\x00\x00\x00IEND\xaeB`\x82":
-        return "entry.png does not end with a valid IEND chunk"
-    return None
+        raise EntryProblem("SHA-256 digest does not match the entry image")
+    check_png_structure(data)
 
 
-def output_candidates():
-    """Yield output paths in resolution order.
+def destination_paths():
+    """Yield the output locations to try, in preference order.
 
-    Blank or whitespace-only environment variables are ignored, so a
-    stray empty $MAKEFUN_OUTPUT_DIR cannot shadow the later fallbacks.
+    Environment variables come first.  $MAKEFUN_OUTPUT_DIR names a
+    directory; $MAKEFUN_OUTPUT names a file.  After those, the harness
+    locations /output/entry.png and ./output/entry.png are tried, and
+    finally a fresh directory under the system temp area, which always
+    exists as a last resort on a writable filesystem.
     """
-    env_dir = (os.environ.get("MAKEFUN_OUTPUT_DIR") or "").strip()
-    if env_dir:
-        yield Path(env_dir) / "entry.png"
-    env_out = (os.environ.get("MAKEFUN_OUTPUT") or "").strip()
-    if env_out:
-        yield Path(env_out)
-    yield Path("/output/entry.png")
-    yield Path.cwd() / "output" / "entry.png"
-    yield Path("/tmp/news-image-20261127-r2/entry.png")
+    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "").strip()
+    if output_dir:
+        yield Path(output_dir) / IMAGE_NAME
+    output_file = os.environ.get("MAKEFUN_OUTPUT", "").strip()
+    if output_file:
+        yield Path(output_file)
+    yield Path("/output") / IMAGE_NAME
+    yield Path.cwd() / "output" / IMAGE_NAME
+    scratch = Path(tempfile.mkdtemp(prefix="news-image-20261127-"))
+    yield scratch / IMAGE_NAME
 
 
-def _inside_repo(path):
-    """True when path would land inside the repository directory."""
-    try:
-        repo = Path(__file__).resolve().parent
-        return repo in path.resolve().parents or path.resolve() == repo
-    except OSError:
-        return False
+def deliver(data):
+    """Write the image bytes to the first usable destination.
 
-
-def write_output(data):
-    """Write data to the first usable candidate path.
-
-    Returns the path written, or None when every candidate failed.
+    Each destination's parent directory is created if needed.  A
+    destination that raises OSError is skipped and the next one is
+    tried; if none of them works, the last error is reported.  After
+    writing, the file is read back and its SHA-256 is compared with
+    the expected digest, so a partial or corrupted write is caught
+    instead of being silently delivered.  The chosen path is returned.
     """
     last_error = None
-    for path in output_candidates():
-        if _inside_repo(path):
-            # Never write into the repository directory: the grader
-            # mounts it read-only, and overwriting the bundled image
-            # would destroy the entry.
-            last_error = OSError(f"candidate inside repo, skipped: {path}")
-            continue
+    failures = []
+    for target in destination_paths():
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-            # Confirm the file round-trips byte-identical before trusting it.
-            if path.read_bytes() != data:
-                raise OSError(f"written file differs from source: {path}")
+            if target.parent != Path("."):
+                target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            written = target.read_bytes()
+            if hashlib.sha256(written).hexdigest() != EXPECTED_SHA256:
+                raise EntryProblem(
+                    "read-back check failed for %s" % target
+                )
+            return target
         except OSError as exc:
             last_error = exc
+            failures.append("%s: %s" % (target, exc))
             continue
-        return path
-    print(f"error: could not write output: {last_error}", file=sys.stderr)
-    return None
+    detail = "; ".join(failures) if failures else str(last_error)
+    raise EntryProblem("no output location is writable: %s" % detail)
 
 
 def main(argv):
-    if "--help" in argv or "-h" in argv:
-        print(__doc__.strip())
-        print()
-        print("Options: --verify  validate the bundled image and exit")
-        print("         --help     show this help and exit")
-        return 0
-
-    # Unknown flags are a caller error: fail loudly instead of
-    # silently ignoring a mistyped option and writing output anyway.
-    known = {"--verify"}
-    unknown = [a for a in argv if a.startswith("-") and a not in known]
-    if unknown:
-        return fail(f"unknown option(s): {' '.join(unknown)}")
-
-    data = read_source()
-    if data is None:
+    """Entry point: validate the image, deliver it, confirm on stdout."""
+    if len(argv) > 1:
+        print("error: this program takes no arguments", file=sys.stderr)
+        return 2
+    try:
+        image_data = load_entry_image()
+        check_entry_image(image_data)
+        deliver(image_data)
+    except EntryProblem as exc:
+        print("error: %s" % exc, file=sys.stderr)
         return 1
-
-    error = validate_png(data)
-    if error is not None:
-        return fail(error)
-
-    if "--verify" in argv:
-        print(
-            f"entry.png OK: {len(data)} bytes, "
-            f"{EXPECTED_WIDTH}x{EXPECTED_HEIGHT} RGB, "
-            f"sha256 {EXPECTED_SHA256}"
-        )
-        return 0
-
-    path = write_output(data)
-    if path is None:
-        return 1
-    print(f"wrote {path} ({len(data)} bytes)")
+    print(CONFIRMATION_LINE)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main(sys.argv))
